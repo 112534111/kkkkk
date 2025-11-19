@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>校園速食戰 (Campus Quick Catch)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'Noto Sans TC', 'sans-serif'],
+                    },
+                    colors: {
+                        'fresh': '#10B981', // Emerald for good items
+                        'boring': '#F59E0B', // Amber for neutral items
+                        'bad': '#EF4444', // Red for bad items
+                        'primary': '#4F46E5', // Indigo
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        body {
+            background-color: #e0f2f1; /* Light Teal background */
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            padding: 20px;
+        }
+        #gameContainer {
+            background: linear-gradient(180deg, #ffffff 0%, #f9fafb 100%);
+            border: 8px solid #4F46E5; /* Primary border */
+            border-radius: 20px;
+            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.2), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
+            padding: 20px;
+            width: 100%;
+            max-width: 600px;
+        }
+        #gameCanvas {
+            background-color: #f0fdfa; /* Lightest teal for canvas */
+            border: 2px dashed #06B6D4; /* Cyan dashed border */
+            border-radius: 12px;
+            touch-action: none; /* Crucial for touch events */
+        }
+        .game-button {
+            transition: all 0.2s ease-in-out;
+            @apply px-6 py-3 font-bold text-lg rounded-full shadow-lg hover:shadow-xl transform hover:scale-105;
+        }
+        #messageBox {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            z-index: 100;
+            min-width: 300px;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="gameContainer">
+        <h1 class="text-3xl font-extrabold text-center text-primary mb-4 flex items-center justify-center">
+            <span class="mr-2">🚀</span> 校園速食戰
+        </h1>
+        <p class="text-center text-gray-600 mb-4 text-sm">目標：接住新鮮食物 (如 🍩 🍣 🍓)，避開無聊舊物 (如 🍞 🍄 🐛)。</p>
+
+        <!-- Game Canvas and Status -->
+        <div class="relative">
+            <canvas id="gameCanvas" width="560" height="400"></canvas>
+            
+            <!-- Game Info Overlay -->
+            <div class="absolute top-2 left-2 p-2 bg-white/70 rounded-lg shadow-md text-sm font-semibold text-gray-800">
+                分數: <span id="scoreDisplay" class="text-fresh">0</span>
+            </div>
+             <div class="absolute top-2 right-2 p-2 bg-white/70 rounded-lg shadow-md text-sm font-semibold text-gray-800">
+                生命: <span id="healthDisplay" class="text-bad">❤️❤️❤️</span>
+            </div>
+
+            <!-- Game Start/Over Message Box -->
+            <div id="messageBox" class="hidden">
+                <div class="p-8 bg-white rounded-xl shadow-2xl border-4 border-primary text-center">
+                    <h2 id="messageTitle" class="text-4xl font-extrabold text-primary mb-3">遊戲結束</h2>
+                    <p id="messageText" class="text-lg text-gray-700 mb-6">您的分數是 0。再試一次，接住更多新鮮食物！</p>
+                    <button id="restartButton" class="game-button bg-primary text-white hover:bg-indigo-700">重新開始</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        document.addEventListener('DOMContentLoaded', () => {
+            const canvas = document.getElementById('gameCanvas');
+            const ctx = canvas.getContext('2d');
+            const scoreDisplay = document.getElementById('scoreDisplay');
+            const healthDisplay = document.getElementById('healthDisplay');
+            const messageBox = document.getElementById('messageBox');
+            const messageTitle = document.getElementById('messageTitle');
+            const messageText = document.getElementById('messageText');
+            const restartButton = document.getElementById('restartButton');
+            
+            // --- Game State Variables ---
+            let gameLoopInterval;
+            let spawnInterval;
+            let score = 0;
+            let health = 3;
+            let gameRunning = false;
+            let lastTime = 0;
+
+            // --- Player (Basket) ---
+            const player = {
+                x: canvas.width / 2 - 40,
+                y: canvas.height - 40,
+                width: 80,
+                height: 30,
+                speed: 10,
+                color: 'rgb(79, 70, 229)', // primary color
+                emoji: '🧺'
+            };
+
+            // --- Game Objects ---
+            let fallingObjects = [];
+            const objectTypes = [
+                { emoji: '🍣', score: 10, type: 'fresh', color: 'fresh' },
+                { emoji: '🍩', score: 10, type: 'fresh', color: 'fresh' },
+                { emoji: '🍓', score: 10, type: 'fresh', color: 'fresh' },
+                { emoji: '🍉', score: 10, type: 'fresh', color: 'fresh' },
+                { emoji: '🍞', score: 1, type: 'boring', color: 'boring' },
+                { emoji: '🍄', score: 1, type: 'boring', color: 'boring' },
+                { emoji: '🥦', score: 1, type: 'boring', color: 'boring' },
+                { emoji: '🐛', score: -1, type: 'bad', color: 'bad' }, // Negative item
+                { emoji: '💩', score: -2, type: 'bad', color: 'bad' }, // Worst item
+            ];
+            
+            const baseSpeed = 1.5;
+
+            // --- Utility Functions ---
+
+            function clamp(num, min, max) {
+                return Math.max(min, Math.min(num, max));
+            }
+
+            function updateDisplay() {
+                scoreDisplay.textContent = score;
+                healthDisplay.innerHTML = '❤️'.repeat(health) + '🤍'.repeat(3 - health);
+            }
+
+            function clearCanvas() {
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+            }
+
+            function drawPlayer() {
+                ctx.font = '30px sans-serif';
+                ctx.fillText(player.emoji, player.x + player.width / 2 - 15, player.y + player.height / 2 + 10);
+                
+                // Draw a simple bucket/basket shape underneath the emoji
+                ctx.fillStyle = player.color;
+                ctx.beginPath();
+                ctx.roundRect(player.x, player.y + 10, player.width, player.height - 10, 5);
+                ctx.fill();
+                ctx.strokeStyle = '#3730A3'; // Darker indigo
+                ctx.lineWidth = 2;
+                ctx.stroke();
+            }
+
+            function drawObjects() {
+                fallingObjects.forEach(obj => {
+                    ctx.font = '24px sans-serif';
+                    ctx.fillText(obj.emoji, obj.x, obj.y);
+                });
+            }
+
+            function spawnObject() {
+                // Increase speed based on score to make it harder
+                const currentSpeed = baseSpeed + Math.floor(score / 50) * 0.5;
+                
+                const type = objectTypes[Math.floor(Math.random() * objectTypes.length)];
+                
+                const newObject = {
+                    x: Math.random() * (canvas.width - 30),
+                    y: -30, // Start above the canvas
+                    width: 30,
+                    height: 30,
+                    speed: currentSpeed + Math.random() * 0.5, // Slight randomness
+                    ...type // Spread emoji, score, type, color
+                };
+                fallingObjects.push(newObject);
+            }
+
+            // --- Game Logic ---
+
+            function updateGame() {
+                clearCanvas();
+                
+                // 1. Move objects
+                for (let i = fallingObjects.length - 1; i >= 0; i--) {
+                    const obj = fallingObjects[i];
+                    obj.y += obj.speed;
+
+                    // 2. Collision detection (Check if object hit the player)
+                    if (obj.y + obj.height >= player.y &&
+                        obj.x + obj.width > player.x &&
+                        obj.x < player.x + player.width) {
+                        
+                        // Hit! Handle score/health change
+                        if (obj.type === 'fresh' || obj.type === 'boring') {
+                            score += obj.score;
+                            showMessage(`+${obj.score}`, 'text-fresh');
+                        } else if (obj.type === 'bad') {
+                            health--;
+                            score = Math.max(0, score + obj.score * 10); // Punish score heavily for bad items
+                            showMessage(`💥 -1 生命! (-${obj.score * 10} 分)`, 'text-bad');
+                        }
+                        
+                        fallingObjects.splice(i, 1); // Remove object after collision
+                        updateDisplay();
+                        
+                        if (health <= 0) {
+                            endGame();
+                            return;
+                        }
+
+                    } else if (obj.y > canvas.height) {
+                        // 3. Object missed (fell off the screen)
+                        if (obj.type === 'fresh') {
+                            health--; // Lose health if a fresh item is missed
+                            showMessage('❌ 錯過新鮮食物!', 'text-bad');
+                            updateDisplay();
+                            if (health <= 0) {
+                                endGame();
+                                return;
+                            }
+                        }
+                        
+                        fallingObjects.splice(i, 1); // Remove missed object
+
+                    }
+                }
+                
+                // 4. Draw everything
+                drawPlayer();
+                drawObjects();
+            }
+
+            // Simple transient message function (like a floating score popup)
+            function showMessage(text, className) {
+                const tempMsg = document.createElement('div');
+                tempMsg.textContent = text;
+                tempMsg.className = `absolute text-xl font-extrabold transition-all duration-700 ease-out opacity-100 ${className}`;
+                tempMsg.style.left = `${player.x + player.width / 2}px`;
+                tempMsg.style.top = `${player.y - 20}px`;
+                tempMsg.style.transform = 'translateX(-50%)';
+                
+                document.getElementById('gameContainer').appendChild(tempMsg);
+                
+                // Animate and remove
+                setTimeout(() => {
+                    tempMsg.style.top = `${player.y - 60}px`;
+                    tempMsg.style.opacity = '0';
+                }, 10);
+                
+                setTimeout(() => {
+                    tempMsg.remove();
+                }, 700);
+            }
+
+
+            function startGame() {
+                score = 0;
+                health = 3;
+                fallingObjects = [];
+                gameRunning = true;
+                messageBox.classList.add('hidden');
+                updateDisplay();
+
+                // Start game loop (using requestAnimationFrame for smoother motion)
+                if (gameLoopInterval) cancelAnimationFrame(gameLoopInterval);
+                gameLoopInterval = requestAnimationFrame(gameLoop);
+
+                // Start object spawning interval
+                if (spawnInterval) clearInterval(spawnInterval);
+                spawnInterval = setInterval(spawnObject, 1000); // Initial spawn rate
+            }
+            
+            function endGame() {
+                gameRunning = false;
+                if (gameLoopInterval) cancelAnimationFrame(gameLoopInterval);
+                if (spawnInterval) clearInterval(spawnInterval);
+
+                messageTitle.textContent = '遊戲結束';
+                messageTitle.classList.remove('text-fresh');
+                messageTitle.classList.add('text-bad');
+                messageText.textContent = `很可惜！您的最終分數是 ${score} 分。下次請更專注於接住新鮮食物！`;
+                restartButton.textContent = '重新開始';
+                messageBox.classList.remove('hidden');
+            }
+
+            // Main game loop using requestAnimationFrame
+            function gameLoop(timestamp) {
+                if (!gameRunning) return;
+
+                const deltaTime = timestamp - lastTime;
+                lastTime = timestamp;
+
+                // Only update when sufficient time has passed (to maintain a stable speed)
+                // This is a simple rate limiter for the game logic update, although
+                // the primary motion is handled by the frame rate.
+                if (deltaTime > 1000 / 60) {
+                    updateGame();
+                }
+
+                requestAnimationFrame(gameLoop);
+            }
+            
+            // --- Input Handling (Mouse/Touch) ---
+
+            function movePlayer(clientX) {
+                if (!gameRunning) return;
+
+                // Get canvas bounding box for relative positioning
+                const rect = canvas.getBoundingClientRect();
+                
+                // Calculate player center based on clientX position
+                let newX = clientX - rect.left - (player.width / 2);
+
+                // Clamp the position within canvas bounds
+                player.x = clamp(newX, 0, canvas.width - player.width);
+            }
+            
+            // Mouse Listener
+            canvas.addEventListener('mousemove', (e) => {
+                movePlayer(e.clientX);
+            });
+            
+            // Touch Listeners (for mobile responsiveness)
+            canvas.addEventListener('touchmove', (e) => {
+                e.preventDefault(); // Prevent scrolling
+                if (e.touches.length > 0) {
+                    movePlayer(e.touches[0].clientX);
+                }
+            }, { passive: false });
+
+            // Restart Button
+            restartButton.addEventListener('click', startGame);
+
+            // Initial setup: Show start message or directly start game
+            function initializeGame() {
+                clearCanvas();
+                drawPlayer();
+                updateDisplay();
+                messageTitle.textContent = '校園速食戰';
+                messageTitle.classList.remove('text-bad');
+                messageTitle.classList.add('text-primary');
+                messageText.textContent = '點擊「開始遊戲」接住新鮮食物，避開舊的！';
+                restartButton.textContent = '開始遊戲';
+                messageBox.classList.remove('hidden');
+                
+                restartButton.removeEventListener('click', startGame); // Remove potential previous listener
+                restartButton.addEventListener('click', () => {
+                    messageBox.classList.add('hidden');
+                    startGame();
+                }, { once: true });
+            }
+
+            initializeGame();
+        });
+    </script>
+</body>
+</html>

@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>比賽背號選擇計分板</title>
+    <!-- Tailwind CSS for modern styling and responsiveness -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f9fb;
+        }
+        .card-shadow {
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+        }
+        .rank-select {
+            transition: all 0.15s ease-in-out;
+            border-left: 4px solid;
+            appearance: none; /* Hide default arrow */
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Cpath d='M7 7l3-3 3 3m0 6l-3 3-3-3' stroke='%234f46e5' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+            background-repeat: no-repeat;
+            background-position: right 0.75rem center;
+            background-size: 1.5em 1.5em;
+            padding-right: 2.5rem;
+        }
+    </style>
+</head>
+<body class="min-h-screen p-4 md:p-8 flex justify-center">
+
+    <!-- Firebase SDK Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, serverTimestamp, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global Firebase variables provided by the Canvas environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app;
+        let db;
+        let auth;
+        let currentUserId = '';
+        let isAuthReady = false;
+
+        // --- Configuration ---
+        const AVAILABLE_BIBS = ['A01', 'A02', 'A03', 'B10', 'B11', 'B12', 'C20', 'C21', 'D33', 'D34'];
+        
+        // --- App State ---
+        let currentScores = [
+            { rank: 1, bib: '' },
+            { rank: 2, bib: '' },
+            { rank: 3, bib: '' },
+            { rank: 4, bib: '' },
+            { rank: 5, bib: '' },
+            { rank: 6, bib: '' },
+        ];
+        
+        // --- DOM Elements ---
+        const statusMessage = document.getElementById('status-message');
+        const scoreForm = document.getElementById('score-form');
+        const resultsTableBody = document.getElementById('results-table-body');
+        const saveButton = document.getElementById('save-button');
+        const userIdDisplay = document.getElementById('user-id-display');
+        const inputContainer = document.getElementById('input-container');
+
+        // ------------------------------------
+        // 1. FIREBASE INITIALIZATION & AUTH
+        // ------------------------------------
+        async function initializeFirebase() {
+            if (!firebaseConfig) {
+                statusMessage.textContent = '錯誤：Firebase 配置未載入。';
+                return;
+            }
+            
+            setLogLevel('debug'); 
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    currentUserId = user.uid;
+                } else {
+                    await signInAnonymously(auth);
+                    currentUserId = auth.currentUser.uid;
+                }
+                
+                userIdDisplay.textContent = `用戶 ID: ${currentUserId.substring(0, 8)}...`;
+                isAuthReady = true;
+                
+                setupRealtimeListener();
+                statusMessage.classList.add('bg-green-100', 'text-green-800');
+                statusMessage.textContent = '連線成功！正在載入最新計分...';
+            });
+
+            if (initialAuthToken) {
+                try {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } catch (error) {
+                    console.error("Custom token sign-in failed. Falling back to anonymous.", error);
+                }
+            } else if (!auth.currentUser) {
+                 await signInAnonymously(auth).catch(e => console.error("Anonymous sign-in failed:", e));
+            }
+        }
+        
+        // ------------------------------------
+        // 2. DATA LISTENER & ACTIONS
+        // ------------------------------------
+        function getScoresRef() {
+            // Store data under the user's private space
+            return doc(db, `artifacts/${appId}/users/${currentUserId}/competition_scores`, 'latest_ranking');
+        }
+
+        function setupRealtimeListener() {
+            if (!db || !isAuthReady) return;
+
+            onSnapshot(getScoresRef(), (docSnapshot) => {
+                if (docSnapshot.exists()) {
+                    const data = docSnapshot.data();
+                    if (data.results && Array.isArray(data.results)) {
+                        // Ensure we always have 6 ranks, even if stored data is partial
+                        data.results.forEach((item, index) => {
+                            if (currentScores[index]) {
+                                currentScores[index].bib = item.bib || '';
+                            }
+                        });
+                    }
+                    renderInputs();
+                    renderResultsTable();
+                    statusMessage.textContent = '最新計分已載入。';
+                } else {
+                    statusMessage.textContent = '請選擇比賽結果並儲存。';
+                    // Do not save default here, just render default state
+                    renderInputs();
+                    renderResultsTable();
+                }
+            }, (error) => {
+                console.error("Error listening to scores:", error);
+                statusMessage.textContent = '連線或載入計分失敗。';
+            });
+        }
+        
+        // Read current values from the select elements
+        function readInputs() {
+            const newScores = [];
+            for (let i = 1; i <= 6; i++) {
+                const selectElement = document.getElementById(`bib-rank-${i}`);
+                newScores.push({
+                    rank: i,
+                    bib: selectElement ? selectElement.value : ''
+                });
+            }
+            currentScores = newScores;
+        }
+        
+        async function saveScores() {
+            if (!db || !currentUserId) return;
+            
+            readInputs(); // Read current values from UI before saving
+
+            // Basic validation: Check for duplicate selections
+            const selectedBibs = currentScores.filter(s => s.bib).map(s => s.bib);
+            const uniqueBibs = new Set(selectedBibs);
+
+            if (selectedBibs.length !== uniqueBibs.size) {
+                alertModal("錯誤", "不可重複選擇背號。請確保每個名次都對應不同的背號。");
+                return;
+            }
+
+            saveButton.textContent = '儲存中...';
+            saveButton.disabled = true;
+
+            try {
+                await setDoc(getScoresRef(), {
+                    results: currentScores,
+                    lastUpdated: serverTimestamp(),
+                    userId: currentUserId
+                }, { merge: false });
+
+                renderResultsTable();
+                statusMessage.textContent = `計分儲存成功！`;
+                statusMessage.classList.remove('bg-yellow-100', 'bg-red-100');
+                statusMessage.classList.add('bg-green-100');
+            } catch (e) {
+                console.error("Error saving scores: ", e);
+                statusMessage.textContent = '儲存失敗。';
+                statusMessage.classList.remove('bg-green-100');
+                statusMessage.classList.add('bg-red-100');
+            } finally {
+                saveButton.textContent = '儲存計分';
+                saveButton.disabled = false;
+            }
+        }
+
+        // ------------------------------------
+        // 3. RENDERING
+        // ------------------------------------
+
+        // Render input fields as select boxes with dynamic options
+        function renderInputs() {
+            const selectedBibs = currentScores.filter(s => s.bib).map(s => s.bib);
+            
+            currentScores.forEach(score => {
+                const rank = score.rank;
+                const selectElement = document.getElementById(`bib-rank-${rank}`);
+                if (!selectElement) return;
+
+                // 1. Clear existing options
+                selectElement.innerHTML = '';
+                
+                // 2. Add placeholder option
+                const placeholder = document.createElement('option');
+                placeholder.value = '';
+                placeholder.textContent = `請選擇背號...`;
+                selectElement.appendChild(placeholder);
+
+                // 3. Populate with available bibs
+                AVAILABLE_BIBS.forEach(bib => {
+                    const option = document.createElement('option');
+                    option.value = bib;
+                    option.textContent = bib;
+                    
+                    const isAlreadySelected = selectedBibs.includes(bib) && bib !== score.bib;
+                    option.disabled = isAlreadySelected;
+                    
+                    if (bib === score.bib) {
+                        option.selected = true;
+                    }
+                    
+                    selectElement.appendChild(option);
+                });
+            });
+        }
+        
+        // Render the final results table
+        function renderResultsTable() {
+            resultsTableBody.innerHTML = '';
+            
+            const rankedScores = currentScores.filter(s => s.bib);
+
+            if (rankedScores.length === 0) {
+                 resultsTableBody.innerHTML = `<tr><td colspan="2" class="py-4 text-center text-gray-500">尚無計分資料。請在上方選擇背號。</td></tr>`;
+                 return;
+            }
+
+            rankedScores.forEach(score => {
+                const row = document.createElement('tr');
+                
+                let rankStyle = 'bg-gray-100 text-gray-800';
+                if (score.rank === 1) rankStyle = 'bg-yellow-100 text-yellow-800 font-bold shadow-md';
+                else if (score.rank === 2) rankStyle = 'bg-gray-200 text-gray-800 font-semibold';
+                else if (score.rank === 3) rankStyle = 'bg-yellow-800 text-white font-semibold shadow-sm';
+
+                row.className = 'border-b border-gray-200 hover:bg-gray-50';
+                row.innerHTML = `
+                    <td class="p-3 whitespace-nowrap">
+                        <span class="inline-block px-3 py-1 rounded-full text-sm ${rankStyle}">
+                            第 ${score.rank} 名
+                        </span>
+                    </td>
+                    <td class="p-3 text-lg font-extrabold text-indigo-600">${score.bib}</td>
+                `;
+                resultsTableBody.appendChild(row);
+            });
+        }
+
+        // ------------------------------------
+        // 4. EVENT LISTENERS & INIT
+        // ------------------------------------
+        scoreForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            saveScores();
+        });
+        
+        // Event listener for changes in select boxes to update the state and re-render options
+        inputContainer.addEventListener('change', (e) => {
+            if (e.target.tagName === 'SELECT' && e.target.id.startsWith('bib-rank-')) {
+                const rank = parseInt(e.target.id.replace('bib-rank-', ''), 10);
+                const newBib = e.target.value;
+
+                // Update the state array
+                const index = currentScores.findIndex(s => s.rank === rank);
+                if (index !== -1) {
+                    currentScores[index].bib = newBib;
+                }
+
+                // Re-render inputs to disable selected options in other selects
+                renderInputs();
+
+                statusMessage.textContent = '排名已變更，請點擊「儲存計分」以保存。';
+                statusMessage.classList.remove('bg-green-100', 'bg-red-100');
+                statusMessage.classList.add('bg-yellow-100');
+            }
+        });
+
+        // Initialize App
+        window.onload = () => {
+             // Generate the select fields dynamically 
+            const rankColors = ['border-yellow-500', 'border-gray-400', 'border-yellow-800', 'border-indigo-300', 'border-indigo-300', 'border-indigo-300'];
+            
+            for (let rank = 1; rank <= 6; rank++) {
+                const div = document.createElement('div');
+                div.className = 'w-full md:w-1/3 p-2';
+                div.innerHTML = `
+                    <label for="bib-rank-${rank}" class="block text-sm font-medium text-gray-700 mb-1">
+                        🏆 第 ${rank} 名 背號:
+                    </label>
+                    <div class="relative">
+                        <select id="bib-rank-${rank}" 
+                                class="w-full p-3 border-2 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 rank-select ${rankColors[rank - 1]}">
+                            <!-- Options will be rendered here by JS -->
+                        </select>
+                    </div>
+                `;
+                inputContainer.appendChild(div);
+            }
+            
+            initializeFirebase();
+        };
+
+        // Utility: Custom Modal 
+        function alertModal(title, message) {
+            const modal = document.getElementById('custom-modal');
+            document.getElementById('modal-title').textContent = title;
+            document.getElementById('modal-message').textContent = message;
+            modal.classList.remove('hidden');
+        }
+
+        function closeModal() {
+            document.getElementById('custom-modal').classList.add('hidden');
+        }
+        window.closeModal = closeModal; // Expose to global scope for button click
+
+    </script>
+
+    <!-- App Main Container -->
+    <div class="w-full max-w-4xl">
+        
+        <header class="mb-8 p-6 bg-white rounded-xl card-shadow">
+            <h1 class="text-4xl font-extrabold text-gray-900 tracking-tight flex items-center">
+                🏅 比賽背號選擇計分板
+            </h1>
+            <p class="text-lg text-indigo-600 mt-2">從預設清單中選擇名次背號，避免輸入錯誤。</p>
+            <p id="user-id-display" class="text-xs mt-3 text-gray-500">載入用戶 ID...</p>
+        </header>
+
+        <p id="status-message" class="text-center p-3 mb-6 bg-yellow-100 text-yellow-800 rounded-lg font-medium transition duration-300">初始化連線中...</p>
+
+        <!-- Score Input Section -->
+        <section class="mb-8 p-6 bg-white rounded-xl card-shadow border-t-4 border-indigo-500">
+            <h2 class="text-2xl font-bold text-gray-800 mb-4">📝 選擇比賽結果 (1-6 名)</h2>
+            <p class="text-sm text-gray-500 mb-4">一旦您選擇了某個背號，它將在其他名次的選單中被禁用，以避免重複。</p>
+            <form id="score-form">
+                <div id="input-container" class="flex flex-wrap -m-2">
+                    <!-- Select fields will be generated here by JS -->
+                </div>
+                
+                <button id="save-button" type="submit" class="w-full bg-indigo-600 text-white font-bold py-3 rounded-xl hover:bg-indigo-700 transition duration-150 mt-4">
+                    儲存計分
+                </button>
+            </form>
+        </section>
+
+        <!-- Results Display Section -->
+        <section class="p-6 bg-white rounded-xl card-shadow">
+            <h2 class="text-2xl font-bold text-gray-800 mb-4">📋 最新比賽排名</h2>
+            <div class="overflow-x-auto">
+                <table class="min-w-full divide-y divide-gray-200">
+                    <thead class="bg-gray-50">
+                        <tr>
+                            <th scope="col" class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                                名次
+                            </th>
+                            <th scope="col" class="px-3 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                                背號 (Bib Number)
+                            </th>
+                        </tr>
+                    </thead>
+                    <tbody id="results-table-body" class="bg-white divide-y divide-gray-200">
+                        <!-- Results will be rendered here by JS -->
+                        <tr><td colspan="2" class="py-4 text-center text-gray-500">載入中...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+    </div>
+
+    <!-- Custom Modal for Alerts (Replacement for alert()) -->
+    <div id="custom-modal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center z-50">
+        <div class="bg-white p-6 rounded-xl max-w-sm w-full shadow-2xl">
+            <h3 id="modal-title" class="text-xl font-bold text-gray-900 mb-3">錯誤</h3>
+            <p id="modal-message" class="text-gray-700 mb-5">訊息</p>
+            <button onclick="closeModal()" class="w-full bg-indigo-600 text-white py-2 rounded-lg font-semibold hover:bg-indigo-700 transition">確定</button>
+        </div>
+    </div>
+
+</body>
+</html>

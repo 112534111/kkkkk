@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>InstaDiscuss 即時討論連線</title>
+    <!-- Tailwind CSS for modern styling and responsiveness -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700;800&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f9fb;
+        }
+        .container-shadow {
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.05);
+        }
+        .tag {
+            display: inline-block;
+            padding: 4px 10px;
+            margin-right: 6px;
+            margin-bottom: 6px;
+            border-radius: 9999px;
+            font-size: 0.875rem;
+            font-weight: 500;
+        }
+    </style>
+</head>
+<body class="min-h-screen p-4 flex justify-center items-start">
+
+    <!-- Firebase SDK Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, query, addDoc, serverTimestamp, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global Firebase variables provided by the Canvas environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app;
+        let db;
+        let auth;
+        let userId = 'loading...';
+        let isAuthReady = false;
+
+        // --- App State ---
+        let currentUserId = '';
+        let userProfile = { id: '', name: '匿名用戶', expertiseTags: ['#討論新手'], isOnline: true, qualityScore: 4.0 };
+        let availableExperts = []; // List of other users (experts)
+        let discussionRequests = []; // List of active discussion requests
+
+        // --- DOM Elements ---
+        const statusDisplay = document.getElementById('status-message');
+        const userIdDisplay = document.getElementById('user-id-display');
+        const requestForm = document.getElementById('request-form');
+        const expertsList = document.getElementById('experts-list');
+        const requestList = document.getElementById('request-list');
+        const postButton = document.getElementById('post-button');
+
+        // Available expertise tags for selection (for posting a request)
+        const allTags = ['軟體開發', '市場行銷', '創業策略', 'UI/UX設計', '法律諮詢', '寫作潤飾', '數據分析'];
+
+        // ------------------------------------
+        // 1. FIREBASE INITIALIZATION & AUTH
+        // ------------------------------------
+        async function initializeFirebase() {
+            if (!firebaseConfig) {
+                statusDisplay.textContent = '錯誤：Firebase 配置未載入。';
+                return;
+            }
+            
+            // Set Firestore log level for debugging
+            setLogLevel('debug'); 
+            
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            // Authentication Listener
+            onAuthStateChanged(auth, async (user) => {
+                if (user) {
+                    currentUserId = user.uid;
+                } else {
+                    // Sign in anonymously if initial token is not available
+                    await signInAnonymously(auth);
+                    currentUserId = auth.currentUser.uid;
+                }
+                
+                userId = currentUserId;
+                userIdDisplay.textContent = `您的用戶 ID: ${userId.substring(0, 8)}... (點擊複製)`;
+                userIdDisplay.onclick = () => copyToClipboard(userId);
+                isAuthReady = true;
+                
+                // Initialize user profile (or fetch existing one)
+                await initializeUserProfile(userId);
+                // Start listening for real-time data
+                setupRealtimeListeners();
+                
+                statusDisplay.textContent = '連線成功！開始發布需求或瀏覽專家。';
+                
+            });
+
+            // Use custom token if provided (the preferred method in this environment)
+            if (initialAuthToken) {
+                try {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } catch (error) {
+                    console.error("Custom token sign-in failed. Falling back to anonymous.", error);
+                    // Fallback handled by onAuthStateChanged listener
+                }
+            } else if (!auth.currentUser) {
+                 // If no token and not yet signed in (prevents double-signin if token fails)
+                 await signInAnonymously(auth).catch(e => console.error("Anonymous sign-in failed:", e));
+            }
+        }
+
+        async function initializeUserProfile(uid) {
+            if (!db) return;
+
+            const profileRef = doc(db, `artifacts/${appId}/public/data/user_profiles`, uid);
+
+            // Fetch current profile data to merge or create new
+            const baseProfile = {
+                id: uid,
+                name: userProfile.name,
+                expertiseTags: userProfile.expertiseTags,
+                isOnline: true,
+                qualityScore: 4.0, // Default score
+                lastSeen: serverTimestamp(),
+            };
+            
+            // Simulate 3 other expert profiles if they don't exist
+            const sampleExperts = [
+                { id: 'expert-a', name: '李組長', expertiseTags: ['軟體開發', '數據分析'], isOnline: true, qualityScore: 4.9 },
+                { id: 'expert-b', name: '王經理', expertiseTags: ['市場行銷', '創業策略'], isOnline: true, qualityScore: 4.7 },
+                { id: 'expert-c', name: '陳律師', expertiseTags: ['法律諮詢', '寫作潤飾'], isOnline: true, qualityScore: 4.5 },
+            ];
+
+            // Set/Update the current user's online status
+            await setDoc(profileRef, baseProfile, { merge: true });
+
+            // Ensure sample experts are present in the collection (simulate a multi-user environment)
+            for (const expert of sampleExperts) {
+                const expertRef = doc(db, `artifacts/${appId}/public/data/user_profiles`, expert.id);
+                await setDoc(expertRef, expert, { merge: true });
+            }
+        }
+
+        // ------------------------------------
+        // 2. REAL-TIME DATA LISTENERS
+        // ------------------------------------
+        function setupRealtimeListeners() {
+            if (!db || !isAuthReady) return;
+
+            // Listener for User Profiles (Experts List)
+            const expertsCollectionRef = collection(db, `artifacts/${appId}/public/data/user_profiles`);
+            // We listen to ALL profiles and filter out the current user later
+            onSnapshot(expertsCollectionRef, (snapshot) => {
+                const profiles = [];
+                snapshot.forEach(doc => {
+                    const profile = doc.data();
+                    if (profile.id !== currentUserId) { // Filter out self
+                        profiles.push(profile);
+                    }
+                });
+                availableExperts = profiles;
+                renderExperts();
+            }, (error) => {
+                console.error("Error listening to user profiles:", error);
+            });
+            
+            // Listener for Discussion Requests
+            const requestsCollectionRef = collection(db, `artifacts/${appId}/public/data/discussion_requests`);
+            onSnapshot(requestsCollectionRef, (snapshot) => {
+                discussionRequests = [];
+                snapshot.forEach(doc => {
+                    discussionRequests.push({ ...doc.data(), id: doc.id });
+                });
+                renderRequests();
+            }, (error) => {
+                console.error("Error listening to discussion requests:", error);
+            });
+        }
+        
+        // ------------------------------------
+        // 3. ACTIONS
+        // ------------------------------------
+        async function postRequest(topic, tags) {
+            if (!db || !isAuthReady) {
+                alertModal('錯誤', 'Firebase 尚未初始化或驗證，請稍後再試。');
+                return;
+            }
+
+            if (!topic || tags.length === 0) {
+                alertModal('警告', '請輸入討論主題並至少選擇一個標籤。');
+                return;
+            }
+
+            try {
+                const requestsCollectionRef = collection(db, `artifacts/${appId}/public/data/discussion_requests`);
+                await addDoc(requestsCollectionRef, {
+                    requesterId: currentUserId,
+                    topic: topic,
+                    requiredTags: tags,
+                    timestamp: serverTimestamp(),
+                    status: 'active',
+                    requesterName: userProfile.name, // Add requester name for display
+                });
+                
+                alertModal('成功', '您的討論需求已發布！正在為您尋找最匹配的專家...');
+                requestForm.reset();
+            } catch (e) {
+                console.error("Error adding document: ", e);
+                alertModal('錯誤', `發布需求失敗: ${e.message}`);
+            }
+        }
+        
+        // ------------------------------------
+        // 4. RENDERING & UI
+        // ------------------------------------
+
+        function createTagElement(text, isExpertise = false) {
+            const el = document.createElement('span');
+            el.className = `tag ${isExpertise ? 'bg-indigo-100 text-indigo-700' : 'bg-gray-200 text-gray-700'}`;
+            el.textContent = text;
+            return el;
+        }
+        
+        // Render the list of available experts
+        function renderExperts() {
+            expertsList.innerHTML = '';
+            if (availableExperts.length === 0) {
+                expertsList.innerHTML = '<p class="text-gray-500 text-center py-4">目前沒有其他用戶在線。</p>';
+                return;
+            }
+
+            availableExperts.forEach(expert => {
+                // Simplified matching: check if the expert is online
+                const isOnline = expert.isOnline; 
+                const bgColor = isOnline ? 'bg-white' : 'bg-gray-100';
+                const shadow = isOnline ? 'shadow-lg' : 'shadow-md';
+
+                const expertItem = document.createElement('div');
+                expertItem.className = `p-4 rounded-xl border border-gray-200 ${bgColor} ${shadow} mb-3 transition duration-300 hover:shadow-xl`;
+                
+                expertItem.innerHTML = `
+                    <div class="flex items-center justify-between">
+                        <div class="flex items-center">
+                            <span class="w-2 h-2 rounded-full ${isOnline ? 'bg-green-500' : 'bg-red-500'} mr-2 animate-pulse"></span>
+                            <h3 class="text-lg font-bold text-gray-800">${expert.name} (${expert.id.substring(0, 4)}...)</h3>
+                        </div>
+                        <span class="text-sm font-semibold text-yellow-600">⭐️ ${expert.qualityScore.toFixed(1)}</span>
+                    </div>
+                    <p class="text-sm text-gray-500 mt-1">
+                        ${isOnline ? '🟢 在線中，可立即連線' : '🔴 離線/忙碌'}
+                    </p>
+                    <div class="mt-3 flex flex-wrap" id="expert-tags-${expert.id}"></div>
+                    <button class="w-full mt-3 bg-indigo-600 text-white py-2 rounded-lg font-semibold hover:bg-indigo-700 transition duration-150 ${isOnline ? '' : 'opacity-50 cursor-not-allowed'}" ${isOnline ? '' : 'disabled'} onclick="alertModal('連線請求', '已向 ${expert.name} 發送連線請求！他們將收到即時通知。')">
+                        ${isOnline ? '⚡️ 直接連線討論' : '排程連線'}
+                    </button>
+                `;
+                expertsList.appendChild(expertItem);
+                
+                const tagsContainer = document.getElementById(`expert-tags-${expert.id}`);
+                (expert.expertiseTags || []).forEach(tag => tagsContainer.appendChild(createTagElement(tag, true)));
+            });
+        }
+        
+        // Render the list of active discussion requests
+        function renderRequests() {
+            requestList.innerHTML = '';
+             if (discussionRequests.length === 0) {
+                requestList.innerHTML = '<p class="text-gray-500 text-center py-4">目前沒有待處理的討論需求。</p>';
+                return;
+            }
+            
+            discussionRequests.sort((a, b) => b.timestamp?.seconds - a.timestamp?.seconds); // Sort by newest first
+
+            discussionRequests.forEach(req => {
+                const requesterIdShort = req.requesterId.substring(0, 4) + '...';
+                const isMyRequest = req.requesterId === currentUserId;
+
+                const requestItem = document.createElement('div');
+                requestItem.className = `p-4 rounded-xl border ${isMyRequest ? 'border-indigo-400 bg-indigo-50' : 'border-gray-200 bg-white'} shadow-md mb-3 transition duration-300`;
+                
+                requestItem.innerHTML = `
+                    <div class="flex justify-between items-start">
+                        <h3 class="text-lg font-bold text-gray-800">${req.topic}</h3>
+                        <span class="text-xs font-medium ${isMyRequest ? 'text-indigo-600' : 'text-gray-500'}">${isMyRequest ? '✅ (您的需求)' : `由 ${req.requesterName || requesterIdShort} 發布`}</span>
+                    </div>
+                    <div class="mt-2 flex flex-wrap" id="request-tags-${req.id}"></div>
+                    <button class="w-full mt-3 ${isMyRequest ? 'bg-red-500 hover:bg-red-600' : 'bg-green-600 hover:bg-green-700'} text-white py-2 rounded-lg font-semibold transition duration-150" onclick="alertModal('回應請求', '${isMyRequest ? '您已取消此請求。' : `您已同意加入 ${req.topic} 的討論！`}')">
+                        ${isMyRequest ? '取消我的請求' : '💡 我可以提供協助 (回應)'}
+                    </button>
+                `;
+                requestList.appendChild(requestItem);
+
+                const tagsContainer = document.getElementById(`request-tags-${req.id}`);
+                (req.requiredTags || []).forEach(tag => tagsContainer.appendChild(createTagElement(tag, false)));
+            });
+        }
+
+        // ------------------------------------
+        // 5. UTILITIES (Alert & Clipboard)
+        // ------------------------------------
+        
+        // Simple modal replacement for alert()
+        function alertModal(title, message) {
+            const modal = document.getElementById('custom-modal');
+            document.getElementById('modal-title').textContent = title;
+            document.getElementById('modal-message').textContent = message;
+            modal.classList.remove('hidden');
+        }
+
+        function closeModal() {
+            document.getElementById('custom-modal').classList.add('hidden');
+        }
+
+        function copyToClipboard(text) {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text).then(() => {
+                    alertModal('複製成功', '用戶 ID 已複製到剪貼簿。');
+                }).catch(err => {
+                    fallbackCopyTextToClipboard(text);
+                });
+            } else {
+                fallbackCopyTextToClipboard(text);
+            }
+        }
+
+        function fallbackCopyTextToClipboard(text) {
+            const textArea = document.createElement("textarea");
+            textArea.value = text;
+            document.body.appendChild(textArea);
+            textArea.focus();
+            textArea.select();
+            try {
+                document.execCommand('copy');
+                alertModal('複製成功', '用戶 ID 已複製到剪貼簿 (Fallback)。');
+            } catch (err) {
+                alertModal('複製失敗', '無法複製用戶 ID。請手動複製。');
+            }
+            document.body.removeChild(textArea);
+        }
+
+        // ------------------------------------
+        // 6. EVENT LISTENERS
+        // ------------------------------------
+        requestForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            
+            postButton.textContent = '發布中...';
+            postButton.disabled = true;
+
+            const topicInput = document.getElementById('topic-input').value.trim();
+            
+            // Get selected tags from checkboxes
+            const selectedTags = Array.from(document.querySelectorAll('input[name="required-tag"]:checked'))
+                                      .map(checkbox => checkbox.value);
+
+            postRequest(topicInput, selectedTags)
+                .finally(() => {
+                    postButton.textContent = '發布需求';
+                    postButton.disabled = false;
+                });
+        });
+
+        // Initialize App
+        window.onload = initializeFirebase;
+
+    </script>
+
+    <!-- App Main Container -->
+    <div class="w-full max-w-4xl container-shadow bg-white p-6 md:p-8 rounded-2xl">
+        
+        <header class="mb-8 border-b pb-4">
+            <h1 class="text-3xl font-extrabold text-indigo-700 tracking-tight">InstaDiscuss ⚡️</h1>
+            <p class="text-sm text-gray-500 mt-1">直接找到人討論，最小化等待時間。</p>
+            <p id="user-id-display" class="text-xs mt-3 p-2 bg-gray-100 rounded-lg text-gray-600 cursor-pointer">載入用戶 ID...</p>
+        </header>
+
+        <p id="status-message" class="text-center p-3 mb-6 bg-yellow-100 text-yellow-800 rounded-lg font-medium">初始化連線中...</p>
+
+        <!-- 1. 發布您的討論請求 -->
+        <section class="mb-10 p-6 bg-indigo-50 rounded-xl border border-indigo-200">
+            <h2 class="text-2xl font-bold text-indigo-700 mb-4">📢 發布您的即時討論需求</h2>
+            <form id="request-form">
+                <div class="mb-4">
+                    <label for="topic-input" class="block text-sm font-medium text-gray-700 mb-1">討論主題/核心問題</label>
+                    <input type="text" id="topic-input" placeholder="例如：新網站的登入流程設計" class="w-full p-3 border border-indigo-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500" required>
+                </div>
+                
+                <div class="mb-6">
+                    <label class="block text-sm font-medium text-gray-700 mb-2">選擇所需專家標籤 (至少一個)</label>
+                    <div id="tag-checkboxes" class="flex flex-wrap gap-2">
+                        <!-- Tags are dynamically rendered by JS for simplicity and reusability, but we'll hardcode here for quick start -->
+                        <label class="inline-flex items-center">
+                            <input type="checkbox" name="required-tag" value="軟體開發" class="rounded text-indigo-600 focus:ring-indigo-500 mr-1">
+                            軟體開發
+                        </label>
+                        <label class="inline-flex items-center">
+                            <input type="checkbox" name="required-tag" value="市場行銷" class="rounded text-indigo-600 focus:ring-indigo-500 mr-1">
+                            市場行銷
+                        </label>
+                        <label class="inline-flex items-center">
+                            <input type="checkbox" name="required-tag" value="創業策略" class="rounded text-indigo-600 focus:ring-indigo-500 mr-1">
+                            創業策略
+                        </label>
+                        <label class="inline-flex items-center">
+                            <input type="checkbox" name="required-tag" value="UI/UX設計" class="rounded text-indigo-600 focus:ring-indigo-500 mr-1">
+                            UI/UX設計
+                        </label>
+                        <label class="inline-flex items-center">
+                            <input type="checkbox" name="required-tag" value="法律諮詢" class="rounded text-indigo-600 focus:ring-indigo-500 mr-1">
+                            法律諮詢
+                        </label>
+                    </div>
+                </div>
+
+                <button id="post-button" type="submit" class="w-full bg-indigo-600 text-white font-bold py-3 rounded-xl hover:bg-indigo-700 transition duration-150">
+                    發布需求
+                </button>
+            </form>
+        </section>
+
+        <!-- 2. 即時連線專家 (其他用戶) -->
+        <section class="mb-10">
+            <h2 class="text-2xl font-bold text-gray-800 mb-4">👥 可連線的即時專家 (Expertise Match)</h2>
+            <div id="experts-list">
+                <!-- Experts list will be rendered here by JS -->
+                <p class="text-gray-500 text-center py-4">載入專家清單中...</p>
+            </div>
+        </section>
+
+         <!-- 3. 進行中的討論請求 -->
+        <section>
+            <h2 class="text-2xl font-bold text-gray-800 mb-4">💬 進行中的討論請求 (供您回應)</h2>
+            <div id="request-list">
+                 <!-- Request list will be rendered here by JS -->
+                 <p class="text-gray-500 text-center py-4">載入請求清單中...</p>
+            </div>
+        </section>
+    </div>
+
+    <!-- Custom Modal for Alerts (Replacement for alert()) -->
+    <div id="custom-modal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center z-50">
+        <div class="bg-white p-6 rounded-xl max-w-sm w-full shadow-2xl">
+            <h3 id="modal-title" class="text-xl font-bold text-gray-900 mb-3">標題</h3>
+            <p id="modal-message" class="text-gray-700 mb-5">訊息</p>
+            <button onclick="closeModal()" class="w-full bg-indigo-600 text-white py-2 rounded-lg font-semibold hover:bg-indigo-700 transition">確定</button>
+        </div>
+    </div>
+
+</body>
+</html>

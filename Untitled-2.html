@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>專注流動計時器 - 最小化分心</title>
+    <!-- 引入 Tailwind CSS 確保響應式設計和美觀 -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* 自定義字體和動畫 */
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap');
+        
+        body {
+            font-family: 'Inter', sans-serif;
+            transition: background-color 0.5s ease;
+        }
+
+        .focus-bg {
+            background-color: #ef4444; /* Red for Focus */
+        }
+        .break-bg {
+            background-color: #22c55e; /* Green for Break */
+        }
+        .timer-glow {
+            text-shadow: 0 0 15px rgba(255, 255, 255, 0.7);
+        }
+        .button-shadow {
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.06);
+            transition: transform 0.1s, box-shadow 0.1s;
+        }
+        .button-shadow:hover {
+            box-shadow: 0 6px 8px -1px rgba(0, 0, 0, 0.15), 0 3px 5px -2px rgba(0, 0, 0, 0.1);
+        }
+        .button-shadow:active {
+            transform: translateY(1px);
+            box-shadow: 0 2px 4px -1px rgba(0, 0, 0, 0.1), 0 1px 2px -2px rgba(0, 0, 0, 0.06);
+        }
+    </style>
+</head>
+<body class="bg-gray-900 min-h-screen flex flex-col justify-center items-center p-4 transition-colors duration-500" id="body-container">
+
+    <!-- 提示音效 (必須是靜音的簡單聲音，使用者不用下載任何東西) -->
+    <audio id="alarm-sound" src="data:audio/wav;base64,UklGRl9vT1JXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAAABmYWN0BAAAAAAAAABkYXRhAAAAAAoBAAAAAElUQQ==" preload="auto"></audio>
+
+    <div class="w-full max-w-lg bg-gray-800 p-8 md:p-10 rounded-3xl shadow-2xl text-white">
+        
+        <h1 class="text-3xl font-bold mb-6 text-center tracking-wider" id="app-title">
+            專注流動計時器
+        </h1>
+
+        <!-- 模式切換標籤 -->
+        <div class="flex justify-center space-x-2 mb-8 p-1 bg-gray-700 rounded-xl">
+            <button id="focus-tab" class="mode-tab px-4 py-2 text-sm md:text-base font-semibold rounded-xl transition-all duration-200 bg-red-600 shadow-md">專注 (25m)</button>
+            <button id="short-break-tab" class="mode-tab px-4 py-2 text-sm md:text-base font-semibold rounded-xl transition-all duration-200 hover:bg-gray-600">短休 (5m)</button>
+            <button id="long-break-tab" class="mode-tab px-4 py-2 text-sm md:text-base font-semibold rounded-xl transition-all duration-200 hover:bg-gray-600">長休 (15m)</button>
+        </div>
+
+        <!-- 計時器顯示 -->
+        <div class="text-center mb-8">
+            <p id="current-mode-display" class="text-xl md:text-2xl font-light mb-2 text-gray-300 transition-colors duration-500">專注時間！</p>
+            <div id="timer-display" class="text-8xl md:text-9xl font-extrabold tracking-tight timer-glow transition-colors duration-500 text-white">
+                25:00
+            </div>
+            <p id="cycle-count" class="text-lg mt-3 text-gray-400">專注循環：0</p>
+        </div>
+
+        <!-- 控制按鈕 -->
+        <div class="flex justify-center space-x-6">
+            <button id="start-pause-btn" class="button-shadow bg-white text-gray-900 font-bold uppercase tracking-widest px-8 py-3 rounded-xl text-xl shadow-lg hover:bg-gray-200 active:bg-gray-300">
+                開始
+            </button>
+            <button id="skip-reset-btn" class="button-shadow bg-gray-600 text-white font-semibold uppercase tracking-wider px-6 py-3 rounded-xl text-lg shadow-lg hover:bg-gray-700 active:bg-gray-800">
+                跳過
+            </button>
+        </div>
+
+        <!-- 任務輸入 (可選，但有助於專注) -->
+        <div class="mt-8">
+            <label for="task-input" class="block text-sm font-medium text-gray-400 mb-2">當前任務（開始後就可以放下手機了）</label>
+            <input type="text" id="task-input" placeholder="例如：完成報告初稿..." class="w-full p-3 bg-gray-700 text-white rounded-lg border border-gray-600 focus:border-red-500 focus:ring focus:ring-red-500 focus:ring-opacity-50 transition">
+        </div>
+
+    </div>
+
+    <script>
+        // ----------------------- JavaScript Logic -----------------------
+
+        // 1. 常量與狀態管理
+        const TIME_SETTINGS = {
+            'focus': 25 * 60, // 25 minutes
+            'short-break': 5 * 60,  // 5 minutes
+            'long-break': 15 * 60 // 15 minutes
+        };
+
+        let timerDuration = TIME_SETTINGS['focus'];
+        let intervalId = null;
+        let isRunning = false;
+        let currentMode = 'focus'; // 'focus', 'short-break', 'long-break'
+        let focusCycles = 0;
+        const LONG_BREAK_CYCLES = 4; // 每 4 個專注循環後進行長休
+
+        // 2. DOM 元素獲取
+        const bodyContainer = document.getElementById('body-container');
+        const timerDisplay = document.getElementById('timer-display');
+        const modeDisplay = document.getElementById('current-mode-display');
+        const cycleCountDisplay = document.getElementById('cycle-count');
+        const startPauseBtn = document.getElementById('start-pause-btn');
+        const skipResetBtn = document.getElementById('skip-reset-btn');
+        const alarmSound = document.getElementById('alarm-sound');
+        
+        // 模式切換按鈕
+        const tabs = {
+            'focus': document.getElementById('focus-tab'),
+            'short-break': document.getElementById('short-break-tab'),
+            'long-break': document.getElementById('long-break-tab'),
+        };
+
+        // 3. 核心計時器函數
+        function formatTime(seconds) {
+            const minutes = Math.floor(seconds / 60);
+            const remainingSeconds = seconds % 60;
+            return `${String(minutes).padStart(2, '0')}:${String(remainingSeconds).padStart(2, '0')}`;
+        }
+
+        function updateDisplay() {
+            timerDisplay.textContent = formatTime(timerDuration);
+            cycleCountDisplay.textContent = `專注循環：${focusCycles}`;
+            
+            // 更新 Title 讓用戶在其他標籤也能看到時間
+            const modeText = currentMode === 'focus' ? '專注' : (currentMode === 'short-break' ? '短休' : '長休');
+            document.title = `(${formatTime(timerDuration)}) ${modeText} | 專注流動計時器`;
+        }
+
+        function switchMode(newMode, isAutoSwitch = false) {
+            // 暫停所有計時器
+            pauseTimer();
+
+            // 如果是自動切換 (時間到了)，播放音效
+            if (isAutoSwitch) {
+                // 嘗試播放音效。由於瀏覽器限制，可能需要用戶主動交互後才能播放
+                try {
+                    alarmSound.currentTime = 0; // 重置音頻到開始
+                    alarmSound.play();
+                } catch (error) {
+                    console.error("無法播放音效，可能是由於瀏覽器策略限制。", error);
+                }
+                
+                // 簡單的視覺提示：閃爍背景 (只有在自動切換時才閃爍)
+                bodyContainer.classList.add('bg-yellow-500');
+                setTimeout(() => {
+                    updateStyles(newMode);
+                }, 500);
+            } else {
+                // 如果是手動切換，直接更新樣式
+                updateStyles(newMode);
+            }
+
+            currentMode = newMode;
+            timerDuration = TIME_SETTINGS[newMode];
+
+            // 更新顯示文字
+            const modeTextMap = {
+                'focus': '專注時間！投入任務吧！',
+                'short-break': '短暫休息，起來走走！',
+                'long-break': '長休息！好好放鬆一下！'
+            };
+            modeDisplay.textContent = modeTextMap[newMode];
+
+            // 更新按鈕文字
+            startPauseBtn.textContent = '開始';
+            skipResetBtn.textContent = '跳過';
+            updateDisplay();
+        }
+
+        function updateStyles(mode) {
+             // 清除舊的背景和標籤樣式
+            bodyContainer.classList.remove('focus-bg', 'break-bg', 'bg-yellow-500');
+            Object.values(tabs).forEach(tab => {
+                tab.classList.remove('bg-red-600', 'bg-green-600', 'shadow-md');
+                tab.classList.add('hover:bg-gray-600');
+            });
+
+            // 設置新的樣式
+            if (mode === 'focus') {
+                bodyContainer.classList.add('focus-bg');
+                tabs['focus'].classList.add('bg-red-600', 'shadow-md');
+                tabs['focus'].classList.remove('hover:bg-gray-600');
+            } else {
+                bodyContainer.classList.add('break-bg');
+                // 對休息模式，我們將短休和長休的標籤都設為綠色
+                if (mode === 'short-break') {
+                    tabs['short-break'].classList.add('bg-green-600', 'shadow-md');
+                    tabs['short-break'].classList.remove('hover:bg-gray-600');
+                } else if (mode === 'long-break') {
+                    tabs['long-break'].classList.add('bg-green-600', 'shadow-md');
+                    tabs['long-break'].classList.remove('hover:bg-gray-600');
+                }
+            }
+        }
+
+
+        function startTimer() {
+            if (isRunning) return;
+
+            isRunning = true;
+            startPauseBtn.textContent = '暫停';
+            updateStyles(currentMode); // 確保樣式在啟動時正確
+
+            intervalId = setInterval(() => {
+                timerDuration--;
+                updateDisplay();
+
+                if (timerDuration <= 0) {
+                    clearInterval(intervalId);
+                    handleTimeUp();
+                }
+            }, 1000);
+        }
+
+        function pauseTimer() {
+            if (!isRunning) return;
+            
+            isRunning = false;
+            clearInterval(intervalId);
+            intervalId = null;
+            startPauseBtn.textContent = '繼續';
+        }
+        
+        function resetTimer() {
+             // 暫停計時器並切換回當前模式的預設時間
+            pauseTimer();
+            switchMode(currentMode, false);
+            startPauseBtn.textContent = '開始';
+        }
+
+        function handleTimeUp() {
+            isRunning = false;
+            
+            // 邏輯判斷，切換到下一個模式
+            if (currentMode === 'focus') {
+                focusCycles++;
+                if (focusCycles % LONG_BREAK_CYCLES === 0) {
+                    switchMode('long-break', true);
+                } else {
+                    switchMode('short-break', true);
+                }
+            } else { // 休息時間到了
+                // 無論是短休還是長休，都切換回專注模式
+                switchMode('focus', true);
+            }
+        }
+
+        function skipMode() {
+            // 執行當前模式結束時的邏輯，但將 isAutoSwitch 設為 false，避免在手動跳過時播放音效
+            pauseTimer();
+            if (currentMode === 'focus') {
+                focusCycles++;
+                if (focusCycles % LONG_BREAK_CYCLES === 0) {
+                    switchMode('long-break', false);
+                } else {
+                    switchMode('short-break', false);
+                }
+            } else {
+                switchMode('focus', false);
+            }
+        }
+
+        // 4. 事件監聽器
+        startPauseBtn.addEventListener('click', () => {
+            if (isRunning) {
+                pauseTimer();
+            } else {
+                startTimer();
+            }
+        });
+
+        skipResetBtn.addEventListener('click', () => {
+             // 如果計時器運行中，則視為「跳過」
+            if (isRunning) {
+                skipMode();
+            } else {
+                 // 如果計時器暫停中或未開始，則視為「重置」
+                resetTimer();
+            }
+        });
+
+        // 模式切換標籤的事件
+        tabs['focus'].addEventListener('click', () => switchMode('focus', false));
+        tabs['short-break'].addEventListener('click', () => switchMode('short-break', false));
+        tabs['long-break'].addEventListener('click', () => switchMode('long-break', false));
+
+
+        // 5. 初始化
+        window.onload = function() {
+            // 初始設定為專注模式
+            updateStyles('focus');
+            updateDisplay();
+
+            // 首次點擊屏幕，嘗試播放靜音音效，繞過瀏覽器對自動播放的限制
+            document.addEventListener('click', () => {
+                if (alarmSound.paused) {
+                    // 為了確保後續能播放，需要一次用戶主動的播放嘗試
+                    alarmSound.play().catch(e => console.log("等待用戶交互以啟用音效..."));
+                    alarmSound.pause(); // 立即暫停，因為只是為了初始化
+                }
+            }, { once: true });
+        };
+
+    </script>
+
+</body>
+</html>
